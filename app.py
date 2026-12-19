@@ -362,6 +362,27 @@ Rules:
     return grades
 
 
+SECTION_TITLES = {
+    "mcq": "MCQs",
+    "short": "Short Questions",
+    "long": "Long Questions",
+}
+
+
+def grouped_questions(questions: list[dict]):
+    """Yield (type, section title with count and marks, questions)."""
+    for qtype in ("mcq", "short", "long"):
+        group = [item for item in questions if item["type"] == qtype]
+        if group:
+            marks = sum(item["marks"] for item in group)
+            title = (
+                f"{SECTION_TITLES[qtype]} "
+                f"({len(group)} Question{'s' if len(group) > 1 else ''}, "
+                f"{marks} Mark{'s' if marks > 1 else ''})"
+            )
+            yield qtype, title, group
+
+
 def build_quiz_paper_text(questions: list[dict]) -> str:
     """Build a printable quiz paper with questions only, no answers."""
     total = sum(item["marks"] for item in questions)
@@ -373,31 +394,43 @@ def build_quiz_paper_text(questions: list[dict]) -> str:
         "in your own words, and they must be technically correct.",
         "",
     ]
-    for index, item in enumerate(questions, start=1):
-        lines.append(
-            f"Q{index}. {item['question']} ({item['marks']} "
-            f"mark{'s' if item['marks'] > 1 else ''})"
-        )
-        if item["type"] == "mcq":
-            for letter, option in zip("ABCD", item["options"]):
-                lines.append(f"   {letter}. {option}")
-            lines.append("")
-        else:
+    index = 0
+    for _qtype, title, group in grouped_questions(questions):
+        lines.append(title)
+        lines.append("-" * len(title))
+        for item in group:
+            index += 1
+            lines.append(
+                f"Q{index}. {item['question']} ({item['marks']} "
+                f"mark{'s' if item['marks'] > 1 else ''})"
+            )
+            if item["type"] == "mcq":
+                for letter, option in zip("ABCD", item["options"]):
+                    lines.append(f"   {letter}. {option}")
             lines.append("")
     return "\n".join(lines)
 
 
 def build_answer_text(questions: list[dict]) -> str:
-    """Simple text file: questions and correct answers only."""
+    """Simple text file: section headings, questions, correct answers."""
     lines = ["QuizMate AI - Questions and Correct Answers", ""]
-    for index, item in enumerate(questions, start=1):
-        lines.append(f"Q{index}. {item['question']}")
-        if item["type"] == "mcq":
-            correct = item["options"][item["correct_index"]]
-            lines.append(f"Correct answer: {correct}")
-        else:
-            lines.append(f"Correct answer: {item.get('model_answer', '')}")
-        lines.append("")
+    index = 0
+    for _qtype, title, group in grouped_questions(questions):
+        lines.append(title)
+        lines.append("-" * len(title))
+        for item in group:
+            index += 1
+            lines.append(f"Q{index}. {item['question']}")
+            if item["type"] == "mcq":
+                for letter, option in zip("ABCD", item["options"]):
+                    lines.append(f"   {letter}. {option}")
+                correct = item["options"][item["correct_index"]]
+                lines.append(f"Correct answer: {correct}")
+            else:
+                lines.append(
+                    f"Correct answer: {item.get('model_answer', '')}"
+                )
+            lines.append("")
     return "\n".join(lines)
 
 
@@ -433,26 +466,30 @@ def build_quiz_paper_pdf(questions: list[dict]) -> bytes:
         ),
         Spacer(1, 6 * mm),
     ]
-    for index, item in enumerate(questions, start=1):
-        story.append(
-            Paragraph(
-                f"<b>Q{index}. {escape(item['question'])}</b> "
-                f"({item['marks']} mark{'s' if item['marks'] > 1 else ''})",
-                styles["Normal"],
-            )
-        )
+    index = 0
+    for _qtype, title, group in grouped_questions(questions):
+        story.append(Paragraph(escape(title), styles["Heading2"]))
         story.append(Spacer(1, 2 * mm))
-        if item["type"] == "mcq":
-            for letter, option in zip("ABCD", item["options"]):
-                story.append(
-                    Paragraph(
-                        f"&nbsp;&nbsp;&nbsp;&nbsp;{letter}. {escape(option)}",
-                        styles["Normal"],
-                    )
+        for item in group:
+            index += 1
+            story.append(
+                Paragraph(
+                    f"<b>Q{index}. {escape(item['question'])}</b> "
+                    f"({item['marks']} mark{'s' if item['marks'] > 1 else ''})",
+                    styles["Normal"],
                 )
-        else:
-            pass  # No answer lines: keeps the paper short.
-        story.append(Spacer(1, 5 * mm))
+            )
+            story.append(Spacer(1, 2 * mm))
+            if item["type"] == "mcq":
+                for letter, option in zip("ABCD", item["options"]):
+                    story.append(
+                        Paragraph(
+                            f"&nbsp;&nbsp;&nbsp;&nbsp;{letter}. "
+                            f"{escape(option)}",
+                            styles["Normal"],
+                        )
+                    )
+            story.append(Spacer(1, 5 * mm))
 
     doc.build(story)
     return buffer.getvalue()
@@ -474,17 +511,19 @@ def build_quiz_paper_docx(questions: list[dict]) -> bytes:
     )
     document.add_paragraph("")
 
-    for index, item in enumerate(questions, start=1):
-        document.add_paragraph(
-            f"Q{index}. {item['question']} ({item['marks']} "
-            f"mark{'s' if item['marks'] > 1 else ''})"
-        )
-        if item["type"] == "mcq":
-            for letter, option in zip("ABCD", item["options"]):
-                document.add_paragraph(f"    {letter}. {option}")
-        else:
-            pass  # No answer lines: keeps the paper short.
-        document.add_paragraph("")
+    index = 0
+    for _qtype, title, group in grouped_questions(questions):
+        document.add_heading(title, level=1)
+        for item in group:
+            index += 1
+            document.add_paragraph(
+                f"Q{index}. {item['question']} ({item['marks']} "
+                f"mark{'s' if item['marks'] > 1 else ''})"
+            )
+            if item["type"] == "mcq":
+                for letter, option in zip("ABCD", item["options"]):
+                    document.add_paragraph(f"    {letter}. {option}")
+            document.add_paragraph("")
 
     buffer = io.BytesIO()
     document.save(buffer)
