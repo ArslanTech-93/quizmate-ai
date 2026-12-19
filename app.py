@@ -1,6 +1,7 @@
 import io
 import json
 import os
+from pathlib import Path
 import re
 
 import requests
@@ -23,7 +24,7 @@ MODELS = [
 ]
 
 # Marks for each question type.
-MARKS = {"mcq": 1, "short": 2, "long": 5}
+MARKS = {"mcq": 1, "short": 2, "long": 8}
 
 st.set_page_config(page_title="QuizMate AI", page_icon="🎓", layout="wide")
 st.title("🎓 QuizMate AI")
@@ -383,11 +384,11 @@ def grouped_questions(questions: list[dict]):
             yield qtype, title, group
 
 
-def build_quiz_paper_text(questions: list[dict]) -> str:
+def build_quiz_paper_text(questions: list[dict], title: str = "Quiz Paper") -> str:
     """Build a printable quiz paper with questions only, no answers."""
     total = sum(item["marks"] for item in questions)
     lines = [
-        "QuizMate AI - Quiz Paper",
+        title,
         "Name: ____________________    Date: ____________________",
         f"Total marks: {total}",
         "Instructions: Attempt all questions. You can also write answers "
@@ -400,10 +401,7 @@ def build_quiz_paper_text(questions: list[dict]) -> str:
         lines.append("-" * len(title))
         for item in group:
             index += 1
-            lines.append(
-                f"Q{index}. {item['question']} ({item['marks']} "
-                f"mark{'s' if item['marks'] > 1 else ''})"
-            )
+            lines.append(f"Q{index}. {item['question']}")
             if item["type"] == "mcq":
                 for letter, option in zip("ABCD", item["options"]):
                     lines.append(f"   {letter}. {option}")
@@ -434,7 +432,7 @@ def build_answer_text(questions: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def build_quiz_paper_pdf(questions: list[dict]) -> bytes:
+def build_quiz_paper_pdf(questions: list[dict], title: str = "Quiz Paper") -> bytes:
     """Printable quiz paper as a PDF file (questions only, no answers)."""
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -444,11 +442,11 @@ def build_quiz_paper_pdf(questions: list[dict]) -> bytes:
         rightMargin=18 * mm,
         topMargin=16 * mm,
         bottomMargin=16 * mm,
-        title="QuizMate AI - Quiz Paper",
+        title=title,
     )
     styles = getSampleStyleSheet()
     story = [
-        Paragraph("QuizMate AI - Quiz Paper", styles["Title"]),
+        Paragraph(title, styles["Title"]),
         Paragraph(
             "Name: ____________________&nbsp;&nbsp;&nbsp;&nbsp;"
             "Date: ____________________",
@@ -474,8 +472,7 @@ def build_quiz_paper_pdf(questions: list[dict]) -> bytes:
             index += 1
             story.append(
                 Paragraph(
-                    f"<b>Q{index}. {escape(item['question'])}</b> "
-                    f"({item['marks']} mark{'s' if item['marks'] > 1 else ''})",
+                    f"<b>Q{index}. {escape(item['question'])}</b>",
                     styles["Normal"],
                 )
             )
@@ -495,10 +492,10 @@ def build_quiz_paper_pdf(questions: list[dict]) -> bytes:
     return buffer.getvalue()
 
 
-def build_quiz_paper_docx(questions: list[dict]) -> bytes:
+def build_quiz_paper_docx(questions: list[dict], title: str = "Quiz Paper") -> bytes:
     """Printable quiz paper as a Word file (questions only, no answers)."""
     document = Document()
-    document.add_heading("QuizMate AI - Quiz Paper", level=0)
+    document.add_heading(title, level=0)
     document.add_paragraph(
         "Name: ____________________    Date: ____________________"
     )
@@ -516,10 +513,7 @@ def build_quiz_paper_docx(questions: list[dict]) -> bytes:
         document.add_heading(title, level=1)
         for item in group:
             index += 1
-            document.add_paragraph(
-                f"Q{index}. {item['question']} ({item['marks']} "
-                f"mark{'s' if item['marks'] > 1 else ''})"
-            )
+            document.add_paragraph(f"Q{index}. {item['question']}")
             if item["type"] == "mcq":
                 for letter, option in zip("ABCD", item["options"]):
                     document.add_paragraph(f"    {letter}. {option}")
@@ -535,10 +529,10 @@ with st.sidebar:
     st.write("How many questions of each type?")
     num_mcq = st.number_input("MCQs (1 mark each)", 0, 15, 5, step=1)
     num_short = st.number_input("Short questions (2 marks each)", 0, 10, 3, step=1)
-    num_long = st.number_input("Long questions (5 marks each)", 0, 5, 2, step=1)
+    num_long = st.number_input("Long questions (8 marks each)", 0, 5, 2, step=1)
     difficulty = st.selectbox("Difficulty", ["Easy", "Medium", "Hard"])
     total_questions = int(num_mcq + num_short + num_long)
-    total_marks = int(num_mcq * 1 + num_short * 2 + num_long * 5)
+    total_marks = int(num_mcq * 1 + num_short * 2 + num_long * 8)
     st.caption(
         f"Total: {total_questions} questions, {total_marks} marks. "
         "Correct answers are shown only after you submit."
@@ -595,6 +589,14 @@ if st.button("Generate Quiz from PDF", type="primary"):
                         "Please try again with fewer questions."
                     )
                 st.session_state["questions"] = generated
+                paper_title = topic.strip()
+                if not paper_title and uploaded is not None:
+                    paper_title = Path(uploaded.name).stem.replace(
+                        "_", " "
+                    ).replace("-", " ").strip()
+                st.session_state["paper_title"] = (
+                    paper_title.title() if paper_title else "Quiz Paper"
+                )
                 st.session_state.pop("result", None)
                 if missing:
                     missing_text = ", ".join(
@@ -620,14 +622,14 @@ if questions:
     with col_pdf:
         st.download_button(
             "Download Quiz Paper (PDF)",
-            data=build_quiz_paper_pdf(questions),
+            data=build_quiz_paper_pdf(questions, st.session_state.get("paper_title", "Quiz Paper")),
             file_name="quizmate-quiz-paper.pdf",
             mime="application/pdf",
         )
     with col_word:
         st.download_button(
             "Download Quiz Paper (Word)",
-            data=build_quiz_paper_docx(questions),
+            data=build_quiz_paper_docx(questions, st.session_state.get("paper_title", "Quiz Paper")),
             file_name="quizmate-quiz-paper.docx",
             mime=(
                 "application/vnd.openxmlformats-officedocument."
