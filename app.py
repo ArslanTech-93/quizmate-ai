@@ -9,25 +9,29 @@ from pypdf import PdfReader
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
-# Agar aik model available na ho to app khud doosra model try karegi.
+# If one model is unavailable, the app automatically tries the next one.
 MODELS = [
     "openai/gpt-oss-20b",
     "llama-3.1-8b-instant",
     "llama-3.3-70b-versatile",
 ]
 
+# Marks for each question type.
+MARKS = {"mcq": 1, "short": 2, "long": 5}
+
 st.set_page_config(page_title="QuizMate AI", page_icon="🎓", layout="wide")
 st.title("🎓 QuizMate AI")
-st.caption("Quiz, Answer Key and Auto Score from Your PDF — RAG Based")
+st.caption("Practice Quiz and Auto Score from Your PDF — RAG Based")
 st.write(
-    "Upload a book or notes PDF. The app first finds the most relevant "
-    "sections of the PDF (Retrieval), then generates a quiz from those "
-    "sections only (Generation), and checks the student's score automatically."
+    "Upload your book or notes PDF and practise on your own. The app first "
+    "finds the most relevant sections of the PDF (Retrieval), then generates "
+    "questions from those sections only (Generation). Correct answers are "
+    "shown only after you submit, along with your score."
 )
 
 
 def get_api_key() -> str:
-    """Key sirf Streamlit Secrets ya environment se aayegi, code se nahi."""
+    """The key comes only from Streamlit Secrets or the environment."""
     try:
         key = st.secrets.get("GROQ_API_KEY", "")
     except Exception:
@@ -59,12 +63,12 @@ def make_chunks(pages: list[dict], size: int = 900, overlap: int = 150) -> list[
 
 
 def retrieve_chunks(chunks: list[dict], topic: str, limit: int = 8) -> list[dict]:
-    """Topic se sab se zyada milte-julte PDF hisse wapas karein (RAG retrieval)."""
+    """Return the PDF sections most relevant to the topic (RAG retrieval)."""
     if len(chunks) <= limit:
         return chunks
 
     if not topic.strip():
-        # Topic na ho to poori PDF se barabar hisse lein.
+        # No topic: take evenly spaced sections from the whole PDF.
         step = len(chunks) / limit
         return [chunks[int(i * step)] for i in range(limit)]
 
@@ -92,8 +96,9 @@ def call_groq(api_key: str, prompt: str) -> str:
                         "role": "system",
                         "content": (
                             "You are an expert teacher. You make quizzes only "
-                            "from the material given to you and you reply with "
-                            "valid JSON only."
+                            "from the material given to you, you mark written "
+                            "answers fairly against the model answer, and you "
+                            "reply with valid JSON only."
                         ),
                     },
                     {"role": "user", "content": prompt},
@@ -108,7 +113,7 @@ def call_groq(api_key: str, prompt: str) -> str:
     raise RuntimeError(last_error)
 
 
-def parse_questions(raw: str) -> list[dict]:
+def parse_json(raw: str) -> dict:
     cleaned = raw.strip()
     cleaned = re.sub(r"^```(?:json)?", "", cleaned).strip()
     cleaned = re.sub(r"```$", "", cleaned).strip()
@@ -116,41 +121,111 @@ def parse_questions(raw: str) -> list[dict]:
     start = cleaned.find("{")
     end = cleaned.rfind("}")
     if start == -1 or end == -1:
-        raise ValueError("AI ka jawab JSON mein nahi aaya.")
+        raise ValueError("The AI reply was not in JSON format.")
 
-    data = json.loads(cleaned[start : end + 1])
+    return json.loads(cleaned[start : end + 1])
+
+
+def parse_questions(raw: str) -> list[dict]:
+    data = parse_json(raw)
     questions = data.get("questions", [])
 
     valid = []
     for item in questions:
-        options = item.get("options", [])
-        correct = item.get("correct_index")
-        if (
-            item.get("question")
-            and isinstance(options, list)
-            and len(options) == 4
-            and isinstance(correct, int)
-            and 0 <= correct < 4
-        ):
-            valid.append(item)
+        qtype = str(item.get("type", "mcq")).lower()
+        if qtype not in MARKS or not item.get("question"):
+            continue
+
+        if qtype == "mcq":
+            options = item.get("options", [])
+            correct = item.get("correct_index")
+            if not (
+                isinstance(options, list)
+                and len(options) == 4
+                and isinstance(correct, int)
+                and 0 <= correct < 4
+            ):
+                continue
+        else:
+            if not item.get("model_answer"):
+                continue
+            item["options"] = []
+            item["correct_index"] = -1
+
+        item["type"] = qtype
+        item["marks"] = MARKS[qtype]
+        valid.append(item)
 
     if not valid:
-        raise ValueError("AI ke jawab mein koi sahi sawal nahi mila.")
+        raise ValueError("No valid questions were found in the AI reply.")
     return valid
+
+
+def trim_to_counts(questions: list[dict], counts: dict) -> list[dict]:
+    """Keep at most the requested number of each question type."""
+    kept = []
+    seen = {"mcq": 0, "short": 0, "long": 0}
+    for item in questions:
+        qtype = item["type"]
+        if seen[qtype] < counts.get(qtype, 0):
+            kept.append(item)
+            seen[qtype] += 1
+    return kept
+
+
+def grade_written_answers(api_key: str, items: list[dict]) -> dict:
+    """Ask the AI to mark short/long answers against the model answers.
+
+    items: list of {index, question, model_answer, student_answer, marks}
+    Returns {index: {"score": float, "feedback": str}}
+    """
+    prompt = f"""
+Mark each student answer fairly against its model answer.
+Give partial marks where part of the answer is correct.
+Do not give marks for facts that are not in the model answer.
+
+ANSWERS TO MARK:
+{json.dumps(items, ensure_ascii=False)}
+
+Reply with JSON only, in exactly this shape:
+{{
+  "grades": [
+    {{"index": 1, "score": 1.5, "feedback": "One short line of feedback."}}
+  ]
+}}
+
+Rules:
+- One grade object for every index given.
+- score must be between 0 and that question's marks.
+"""
+    data = parse_json(call_groq(api_key, prompt))
+
+    grades = {}
+    marks_by_index = {item["index"]: item["marks"] for item in items}
+    for grade in data.get("grades", []):
+        index = grade.get("index")
+        if index in marks_by_index:
+            score = float(grade.get("score", 0))
+            score = max(0.0, min(score, float(marks_by_index[index])))
+            grades[index] = {
+                "score": score,
+                "feedback": str(grade.get("feedback", "")),
+            }
+    return grades
 
 
 with st.sidebar:
     st.header("Quiz Settings")
-    class_level = st.selectbox(
-        "Class / level",
-        ["Class 9", "Class 10", "1st Year", "2nd Year", "BS / University", "General"],
-    )
-    num_questions = st.slider("Number of questions", 5, 15, 10)
+    st.write("How many questions of each type?")
+    num_mcq = st.number_input("MCQs (1 mark each)", 0, 15, 5, step=1)
+    num_short = st.number_input("Short questions (2 marks each)", 0, 10, 3, step=1)
+    num_long = st.number_input("Long questions (5 marks each)", 0, 5, 2, step=1)
     difficulty = st.selectbox("Difficulty", ["Easy", "Medium", "Hard"])
-    teacher_mode = st.toggle("Teacher mode (show answer key)", value=False)
+    total_questions = int(num_mcq + num_short + num_long)
+    total_marks = int(num_mcq * 1 + num_short * 2 + num_long * 5)
     st.caption(
-        "The API key is stored in Streamlit Secrets. It is never "
-        "written in the code."
+        f"Total: {total_questions} questions, {total_marks} marks. "
+        "Correct answers are shown only after you submit."
     )
 
 uploaded = st.file_uploader("Upload your book / notes PDF", type=["pdf"])
@@ -165,7 +240,9 @@ if uploaded is not None:
 if st.button("Generate Quiz from PDF", type="primary"):
     api_key = get_api_key()
 
-    if uploaded is None:
+    if total_questions == 0:
+        st.error("Please select at least one question (MCQ, short or long).")
+    elif uploaded is None:
         st.error("Please upload a PDF first.")
     elif not api_key:
         st.error(
@@ -188,8 +265,17 @@ if st.button("Generate Quiz from PDF", type="primary"):
                     f"[Page {chunk['page']}]\n{chunk['text']}" for chunk in selected
                 )
 
+                counts = {
+                    "mcq": int(num_mcq),
+                    "short": int(num_short),
+                    "long": int(num_long),
+                }
                 prompt = f"""
-Create exactly {num_questions} MCQs for {class_level} students.
+Create questions for a student to practise, in exactly these numbers:
+- MCQ questions (type: mcq): {counts["mcq"]}
+- Short questions (type: short, 2-4 line answer): {counts["short"]}
+- Long questions (type: long, detailed paragraph answer): {counts["long"]}
+Total questions: {total_questions}. Do not create any type whose number is 0.
 Difficulty: {difficulty}
 Topic focus: {topic or "the whole document"}
 
@@ -203,23 +289,38 @@ Reply with JSON only, in exactly this shape:
 {{
   "questions": [
     {{
+      "type": "mcq",
       "question": "Question text?",
       "options": ["Option A", "Option B", "Option C", "Option D"],
       "correct_index": 0,
+      "model_answer": "",
       "explanation": "One short line why this answer is correct.",
+      "source_page": 1
+    }},
+    {{
+      "type": "short",
+      "question": "Question text?",
+      "options": [],
+      "correct_index": -1,
+      "model_answer": "The correct answer in 2-4 lines, from the material.",
+      "explanation": "One short line about the key point.",
       "source_page": 1
     }}
   ]
 }}
 
 Rules:
-- correct_index is 0, 1, 2 or 3.
+- For mcq: exactly 4 options, correct_index is 0, 1, 2 or 3, model_answer empty.
+- For short/long: options empty, correct_index -1, model_answer filled from the material.
 - source_page must be the page number shown in the material.
-- Make wrong options believable but clearly wrong.
+- Make wrong MCQ options believable but clearly wrong.
 """
 
                 raw = call_groq(api_key, prompt)
-                st.session_state["questions"] = parse_questions(raw)
+                generated = trim_to_counts(parse_questions(raw), counts)
+                if not generated:
+                    raise ValueError("No valid questions were generated.")
+                st.session_state["questions"] = generated
                 st.session_state.pop("result", None)
                 st.success(
                     f"Your quiz is ready! Read {len(pages)} pages and used "
@@ -237,66 +338,110 @@ if questions:
     with st.form("quiz_form"):
         answers = []
         for index, item in enumerate(questions, start=1):
-            answer = st.radio(
-                f"Q{index}. {item['question']}",
-                item["options"],
-                index=None,
-                key=f"answer_{index}",
-            )
+            label = f"Q{index}. {item['question']} ({item['marks']} mark{'s' if item['marks'] > 1 else ''})"
+            if item["type"] == "mcq":
+                answer = st.radio(
+                    label,
+                    item["options"],
+                    index=None,
+                    key=f"answer_{index}",
+                )
+            elif item["type"] == "short":
+                answer = st.text_area(label, height=100, key=f"answer_{index}")
+            else:
+                answer = st.text_area(label, height=200, key=f"answer_{index}")
             answers.append(answer)
         submitted = st.form_submit_button("Submit and See Your Score")
 
     if submitted:
-        if any(answer is None for answer in answers):
-            st.warning("Please answer all questions first.")
-        else:
-            score = sum(
-                1
-                for answer, item in zip(answers, questions)
-                if answer == item["options"][item["correct_index"]]
+        unanswered = [
+            index
+            for index, answer in enumerate(answers, start=1)
+            if answer is None or (isinstance(answer, str) and not answer.strip())
+        ]
+        if unanswered:
+            st.warning(
+                "Please answer all questions first. "
+                f"Missing: {', '.join('Q' + str(i) for i in unanswered)}"
             )
+        else:
+            grades = {}
+            written = [
+                {
+                    "index": index,
+                    "question": item["question"],
+                    "model_answer": item.get("model_answer", ""),
+                    "student_answer": answer,
+                    "marks": item["marks"],
+                }
+                for index, (answer, item) in enumerate(
+                    zip(answers, questions), start=1
+                )
+                if item["type"] in ("short", "long")
+            ]
+
+            grading_error = ""
+            if written:
+                with st.spinner("Checking your written answers..."):
+                    try:
+                        grades = grade_written_answers(get_api_key(), written)
+                    except Exception as error:
+                        grading_error = str(error)[:400]
+
+            score = 0.0
+            for index, (answer, item) in enumerate(
+                zip(answers, questions), start=1
+            ):
+                if item["type"] == "mcq":
+                    if answer == item["options"][item["correct_index"]]:
+                        score += item["marks"]
+                else:
+                    score += grades.get(index, {}).get("score", 0.0)
+
             st.session_state["result"] = {
                 "score": score,
                 "answers": answers,
+                "grades": grades,
+                "grading_error": grading_error,
             }
 
     result = st.session_state.get("result")
     if result:
-        total = len(questions)
+        total = sum(item["marks"] for item in questions)
         score = result["score"]
-        st.metric("Your score", f"{score} / {total}")
-        st.progress(score / total)
+        score_text = f"{score:g} / {total}"
+        st.metric("Your score", score_text)
+        st.progress(score / total if total else 0)
+
+        if result.get("grading_error"):
+            st.warning(
+                "Written answers could not be marked automatically. "
+                "Compare your answers with the model answers below."
+            )
+            st.caption(result["grading_error"])
 
         for index, (answer, item) in enumerate(
             zip(result["answers"], questions), start=1
         ):
-            correct_answer = item["options"][item["correct_index"]]
-            if answer == correct_answer:
-                st.success(f"Q{index} is correct.")
+            if item["type"] == "mcq":
+                correct_answer = item["options"][item["correct_index"]]
+                if answer == correct_answer:
+                    st.success(f"Q{index} is correct. ({item['marks']} mark)")
+                else:
+                    st.error(
+                        f"Q{index} is incorrect. Correct answer: {correct_answer}"
+                    )
             else:
-                st.error(f"Q{index} is incorrect. Correct answer: {correct_answer}")
+                grade = result["grades"].get(index, {})
+                earned = grade.get("score", 0.0)
+                st.info(
+                    f"Q{index}: {earned:g} / {item['marks']} marks. "
+                    f"{grade.get('feedback', '')}"
+                )
+                st.write(f"**Model answer:** {item.get('model_answer', '')}")
+
             if item.get("explanation"):
                 st.caption(
                     f"Explanation: {item['explanation']} "
                     f"(Source: Page {item.get('source_page', '?')})"
                 )
-
-    if teacher_mode:
-        st.subheader("Answer Key (Teacher Mode)")
-        lines = []
-        for index, item in enumerate(questions, start=1):
-            correct_answer = item["options"][item["correct_index"]]
-            line = (
-                f"Q{index}. {item['question']}\n"
-                f"Answer: {correct_answer}\n"
-                f"Source page: {item.get('source_page', '?')}\n"
-            )
-            lines.append(line)
-            st.write(line)
-
-        st.download_button(
-            "Download Answer Key (.txt)",
-            data="\n".join(lines),
-            file_name="quizmate-answer-key.txt",
-            mime="text/plain",
-        )
