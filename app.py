@@ -5,7 +5,13 @@ import re
 
 import requests
 import streamlit as st
+from docx import Document
 from pypdf import PdfReader
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+from xml.sax.saxutils import escape
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
@@ -263,37 +269,113 @@ def build_quiz_paper_text(questions: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def build_result_text(questions: list[dict], result: dict) -> str:
-    """Build a downloadable text file with questions, answers and score."""
-    total = sum(item["marks"] for item in questions)
-    lines = [
-        "QuizMate AI - Quiz Result",
-        f"Score: {result['score']:g} / {total}",
-        "",
-    ]
-    for index, (answer, item) in enumerate(
-        zip(result["answers"], questions), start=1
-    ):
-        lines.append(f"Q{index}. {item['question']} ({item['marks']} marks)")
-        lines.append(f"Your answer: {answer}")
+def build_answer_text(questions: list[dict]) -> str:
+    """Simple text file: questions and correct answers only."""
+    lines = ["QuizMate AI - Questions and Correct Answers", ""]
+    for index, item in enumerate(questions, start=1):
+        lines.append(f"Q{index}. {item['question']}")
         if item["type"] == "mcq":
             correct = item["options"][item["correct_index"]]
-            earned = item["marks"] if answer == correct else 0
             lines.append(f"Correct answer: {correct}")
-            lines.append(f"Marks: {earned:g} / {item['marks']}")
         else:
-            grade = result.get("grades", {}).get(index, {})
-            lines.append(f"Model answer: {item.get('model_answer', '')}")
-            lines.append(
-                f"Marks: {grade.get('score', 0):g} / {item['marks']}"
-            )
-            if grade.get("feedback"):
-                lines.append(f"Feedback: {grade['feedback']}")
-        if item.get("explanation"):
-            lines.append(f"Explanation: {item['explanation']}")
-        lines.append(f"Source page: {item.get('source_page', '?')}")
+            lines.append(f"Correct answer: {item.get('model_answer', '')}")
         lines.append("")
     return "\n".join(lines)
+
+
+def build_quiz_paper_pdf(questions: list[dict]) -> bytes:
+    """Printable quiz paper as a PDF file (questions only, no answers)."""
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=18 * mm,
+        rightMargin=18 * mm,
+        topMargin=16 * mm,
+        bottomMargin=16 * mm,
+        title="QuizMate AI - Quiz Paper",
+    )
+    styles = getSampleStyleSheet()
+    story = [
+        Paragraph("QuizMate AI - Quiz Paper", styles["Title"]),
+        Paragraph(
+            "Name: ____________________&nbsp;&nbsp;&nbsp;&nbsp;"
+            "Date: ____________________",
+            styles["Normal"],
+        ),
+        Spacer(1, 4 * mm),
+        Paragraph(
+            f"Total marks: {sum(item['marks'] for item in questions)}",
+            styles["Normal"],
+        ),
+        Paragraph(
+            "Instructions: Attempt all questions. Write short and long "
+            "answers in your own words.",
+            styles["Normal"],
+        ),
+        Spacer(1, 6 * mm),
+    ]
+    for index, item in enumerate(questions, start=1):
+        story.append(
+            Paragraph(
+                f"<b>Q{index}. {escape(item['question'])}</b> "
+                f"({item['marks']} mark{'s' if item['marks'] > 1 else ''})",
+                styles["Normal"],
+            )
+        )
+        story.append(Spacer(1, 2 * mm))
+        if item["type"] == "mcq":
+            for letter, option in zip("ABCD", item["options"]):
+                story.append(
+                    Paragraph(
+                        f"&nbsp;&nbsp;&nbsp;&nbsp;{letter}. {escape(option)}",
+                        styles["Normal"],
+                    )
+                )
+        else:
+            blank_lines = 3 if item["type"] == "short" else 8
+            for _ in range(blank_lines):
+                story.append(Paragraph("_" * 88, styles["Normal"]))
+                story.append(Spacer(1, 3 * mm))
+        story.append(Spacer(1, 5 * mm))
+
+    doc.build(story)
+    return buffer.getvalue()
+
+
+def build_quiz_paper_docx(questions: list[dict]) -> bytes:
+    """Printable quiz paper as a Word file (questions only, no answers)."""
+    document = Document()
+    document.add_heading("QuizMate AI - Quiz Paper", level=0)
+    document.add_paragraph(
+        "Name: ____________________    Date: ____________________"
+    )
+    document.add_paragraph(
+        f"Total marks: {sum(item['marks'] for item in questions)}"
+    )
+    document.add_paragraph(
+        "Instructions: Attempt all questions. Write short and long "
+        "answers in your own words."
+    )
+    document.add_paragraph("")
+
+    for index, item in enumerate(questions, start=1):
+        document.add_paragraph(
+            f"Q{index}. {item['question']} ({item['marks']} "
+            f"mark{'s' if item['marks'] > 1 else ''})"
+        )
+        if item["type"] == "mcq":
+            for letter, option in zip("ABCD", item["options"]):
+                document.add_paragraph(f"    {letter}. {option}")
+        else:
+            blank_lines = 3 if item["type"] == "short" else 8
+            for _ in range(blank_lines):
+                document.add_paragraph("_" * 88)
+        document.add_paragraph("")
+
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
 
 
 with st.sidebar:
@@ -436,12 +518,24 @@ Rules:
 questions = st.session_state.get("questions", [])
 
 if questions:
-    st.download_button(
-        "Download Quiz Paper (.txt) - Print and Solve on Paper",
-        data=build_quiz_paper_text(questions),
-        file_name="quizmate-quiz-paper.txt",
-        mime="text/plain",
-    )
+    col_pdf, col_word = st.columns(2)
+    with col_pdf:
+        st.download_button(
+            "Download Quiz Paper (PDF)",
+            data=build_quiz_paper_pdf(questions),
+            file_name="quizmate-quiz-paper.pdf",
+            mime="application/pdf",
+        )
+    with col_word:
+        st.download_button(
+            "Download Quiz Paper (Word)",
+            data=build_quiz_paper_docx(questions),
+            file_name="quizmate-quiz-paper.docx",
+            mime=(
+                "application/vnd.openxmlformats-officedocument."
+                "wordprocessingml.document"
+            ),
+        )
     st.caption(
         "The quiz paper contains questions only, no answers. "
         "Print it and solve it on paper if you prefer."
@@ -560,8 +654,8 @@ if questions:
                 )
 
         st.download_button(
-            "Download Questions and Answers (.txt)",
-            data=build_result_text(questions, result),
-            file_name="quizmate-questions-and-answers.txt",
+            "Download Questions and Correct Answers (.txt)",
+            data=build_answer_text(questions),
+            file_name="quizmate-questions-and-correct-answers.txt",
             mime="text/plain",
         )
