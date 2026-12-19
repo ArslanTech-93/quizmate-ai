@@ -197,6 +197,10 @@ def grade_written_answers(api_key: str, items: list[dict]) -> dict:
     """
     prompt = f"""
 Mark each student answer fairly against its model answer.
+Mark on concept and technical correctness, NOT word by word:
+accept the student's own wording, synonyms and different sentence
+order if the meaning and key points are correct. Do not cut marks
+for spelling or grammar if the meaning is clear.
 Give partial marks where part of the answer is correct.
 Do not give marks for facts that are not in the model answer.
 
@@ -228,6 +232,68 @@ Rules:
                 "feedback": str(grade.get("feedback", "")),
             }
     return grades
+
+
+def build_quiz_paper_text(questions: list[dict]) -> str:
+    """Build a printable quiz paper with questions only, no answers."""
+    total = sum(item["marks"] for item in questions)
+    lines = [
+        "QuizMate AI - Quiz Paper",
+        "Name: ____________________    Date: ____________________",
+        f"Total marks: {total}",
+        "Instructions: Attempt all questions. Write short and long "
+        "answers in your own words.",
+        "",
+    ]
+    for index, item in enumerate(questions, start=1):
+        lines.append(
+            f"Q{index}. {item['question']} ({item['marks']} "
+            f"mark{'s' if item['marks'] > 1 else ''})"
+        )
+        if item["type"] == "mcq":
+            for letter, option in zip("ABCD", item["options"]):
+                lines.append(f"   {letter}. {option}")
+            lines.append("")
+        elif item["type"] == "short":
+            lines.extend(["   ________________________________________"] * 3)
+            lines.append("")
+        else:
+            lines.extend(["   ________________________________________"] * 8)
+            lines.append("")
+    return "\n".join(lines)
+
+
+def build_result_text(questions: list[dict], result: dict) -> str:
+    """Build a downloadable text file with questions, answers and score."""
+    total = sum(item["marks"] for item in questions)
+    lines = [
+        "QuizMate AI - Quiz Result",
+        f"Score: {result['score']:g} / {total}",
+        "",
+    ]
+    for index, (answer, item) in enumerate(
+        zip(result["answers"], questions), start=1
+    ):
+        lines.append(f"Q{index}. {item['question']} ({item['marks']} marks)")
+        lines.append(f"Your answer: {answer}")
+        if item["type"] == "mcq":
+            correct = item["options"][item["correct_index"]]
+            earned = item["marks"] if answer == correct else 0
+            lines.append(f"Correct answer: {correct}")
+            lines.append(f"Marks: {earned:g} / {item['marks']}")
+        else:
+            grade = result.get("grades", {}).get(index, {})
+            lines.append(f"Model answer: {item.get('model_answer', '')}")
+            lines.append(
+                f"Marks: {grade.get('score', 0):g} / {item['marks']}"
+            )
+            if grade.get("feedback"):
+                lines.append(f"Feedback: {grade['feedback']}")
+        if item.get("explanation"):
+            lines.append(f"Explanation: {item['explanation']}")
+        lines.append(f"Source page: {item.get('source_page', '?')}")
+        lines.append("")
+    return "\n".join(lines)
 
 
 with st.sidebar:
@@ -370,6 +436,16 @@ Rules:
 questions = st.session_state.get("questions", [])
 
 if questions:
+    st.download_button(
+        "Download Quiz Paper (.txt) - Print and Solve on Paper",
+        data=build_quiz_paper_text(questions),
+        file_name="quizmate-quiz-paper.txt",
+        mime="text/plain",
+    )
+    st.caption(
+        "The quiz paper contains questions only, no answers. "
+        "Print it and solve it on paper if you prefer."
+    )
     st.subheader("Attempt the Quiz")
 
     with st.form("quiz_form"):
@@ -482,3 +558,10 @@ if questions:
                     f"Explanation: {item['explanation']} "
                     f"(Source: Page {item.get('source_page', '?')})"
                 )
+
+        st.download_button(
+            "Download Questions and Answers (.txt)",
+            data=build_result_text(questions, result),
+            file_name="quizmate-questions-and-answers.txt",
+            mime="text/plain",
+        )
