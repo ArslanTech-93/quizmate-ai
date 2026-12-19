@@ -152,22 +152,57 @@ def parse_questions(raw: str) -> list[dict]:
     data = parse_json(raw)
     questions = data.get("questions", [])
 
+    type_names = {
+        "mcq": "mcq",
+        "mcqs": "mcq",
+        "multiple choice": "mcq",
+        "multiple_choice": "mcq",
+        "short": "short",
+        "short question": "short",
+        "short_question": "short",
+        "long": "long",
+        "long question": "long",
+        "long_question": "long",
+    }
+
     valid = []
     for item in questions:
-        qtype = str(item.get("type", "mcq")).lower()
+        if not isinstance(item, dict):
+            continue
+        qtype = type_names.get(str(item.get("type", "mcq")).strip().lower())
         if qtype not in MARKS or not item.get("question"):
             continue
 
+        # Accept model_answer under a few common key names.
+        if not item.get("model_answer"):
+            item["model_answer"] = (
+                item.get("correct_answer") or item.get("answer") or ""
+            )
+
         if qtype == "mcq":
             options = item.get("options", [])
+            if isinstance(options, dict):
+                options = [options.get(letter, "") for letter in "ABCD"]
             correct = item.get("correct_index")
+            if isinstance(correct, str):
+                correct = (
+                    "ABCD".index(correct.strip().upper())
+                    if correct.strip().upper() in "ABCD"
+                    and len(correct.strip()) == 1
+                    else int(correct)
+                    if correct.strip().isdigit()
+                    else -1
+                )
             if not (
                 isinstance(options, list)
                 and len(options) == 4
+                and all(str(option).strip() for option in options)
                 and isinstance(correct, int)
                 and 0 <= correct < 4
             ):
                 continue
+            item["options"] = options
+            item["correct_index"] = correct
         else:
             if not item.get("model_answer"):
                 continue
@@ -193,6 +228,93 @@ def trim_to_counts(questions: list[dict], counts: dict) -> list[dict]:
             kept.append(item)
             seen[qtype] += 1
     return kept
+
+
+def generate_questions(
+    api_key: str, counts: dict, difficulty: str, topic: str, context: str
+) -> tuple[list[dict], dict]:
+    """Generate each question type separately so counts are honoured.
+
+    Returns (questions, missing) where missing shows how many of each
+    type could not be generated after retries.
+    """
+    type_labels = {
+        "mcq": "MCQ questions (type: mcq)",
+        "short": "short questions (type: short, 2-3 line answer)",
+        "long": "long questions (type: long, detailed paragraph answer)",
+    }
+    all_questions = []
+    missing = {}
+
+    for qtype, wanted in counts.items():
+        if wanted <= 0:
+            continue
+
+        prompt = f"""
+Create exactly {wanted} {type_labels[qtype]} for a student to practise.
+Difficulty: {difficulty}
+Topic focus: {topic or "the whole document"}
+
+Use ONLY the document material below. Do not use outside knowledge.
+If the material does not support a question, do not invent it.
+
+DOCUMENT MATERIAL:
+{context}
+
+Reply with JSON only, in exactly this shape:
+{{
+  "questions": [
+    {{
+      "type": "{qtype}",
+      "question": "Question text?",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correct_index": 0,
+      "model_answer": "",
+      "explanation": "One short line why this answer is correct.",
+      "source_page": 1
+    }}
+  ]
+}}
+
+Rules:
+- Create exactly {wanted} questions, all of type "{qtype}". No other type.
+- For mcq: exactly 4 options, correct_index is 0, 1, 2 or 3, model_answer empty.
+- For short/long: options empty, correct_index -1, model_answer filled from
+  the material, maximum 6 short lines. Keep every string short and escape
+  quotes inside strings.
+- source_page must be the page number shown in the material.
+- Make wrong MCQ options believable but clearly wrong.
+"""
+
+        best = []
+        for attempt in range(3):
+            attempt_prompt = prompt
+            if attempt:
+                attempt_prompt += (
+                    "\n\nIMPORTANT: Your previous reply did not contain "
+                    f"exactly {wanted} valid {qtype} questions in valid "
+                    "JSON. Reply again with valid JSON only, exactly "
+                    f"{wanted} questions, shorter model answers, and "
+                    "escaped quotes inside strings."
+                )
+            try:
+                raw = call_groq(api_key, attempt_prompt)
+                generated = trim_to_counts(
+                    parse_questions(raw), {qtype: wanted}
+                )
+                generated = [q for q in generated if q["type"] == qtype]
+                if len(generated) > len(best):
+                    best = generated
+                if len(best) >= wanted:
+                    break
+            except Exception:
+                continue
+
+        all_questions.extend(best)
+        if len(best) < wanted:
+            missing[qtype] = wanted - len(best)
+
+    return all_questions, missing
 
 
 def grade_written_answers(api_key: str, items: list[dict]) -> dict:
@@ -247,8 +369,8 @@ def build_quiz_paper_text(questions: list[dict]) -> str:
         "QuizMate AI - Quiz Paper",
         "Name: ____________________    Date: ____________________",
         f"Total marks: {total}",
-        "Instructions: Attempt all questions. Write short and long "
-        "answers in your own words.",
+        "Instructions: Attempt all questions. You can also write answers "
+        "in your own words, and they must be technically correct.",
         "",
     ]
     for index, item in enumerate(questions, start=1):
@@ -260,11 +382,7 @@ def build_quiz_paper_text(questions: list[dict]) -> str:
             for letter, option in zip("ABCD", item["options"]):
                 lines.append(f"   {letter}. {option}")
             lines.append("")
-        elif item["type"] == "short":
-            lines.extend(["   ________________________________________"] * 3)
-            lines.append("")
         else:
-            lines.extend(["   ________________________________________"] * 8)
             lines.append("")
     return "\n".join(lines)
 
@@ -309,8 +427,8 @@ def build_quiz_paper_pdf(questions: list[dict]) -> bytes:
             styles["Normal"],
         ),
         Paragraph(
-            "Instructions: Attempt all questions. Write short and long "
-            "answers in your own words.",
+            "Instructions: Attempt all questions. You can also write answers "
+            "in your own words, and they must be technically correct.",
             styles["Normal"],
         ),
         Spacer(1, 6 * mm),
@@ -333,10 +451,7 @@ def build_quiz_paper_pdf(questions: list[dict]) -> bytes:
                     )
                 )
         else:
-            blank_lines = 3 if item["type"] == "short" else 8
-            for _ in range(blank_lines):
-                story.append(Paragraph("_" * 88, styles["Normal"]))
-                story.append(Spacer(1, 3 * mm))
+            pass  # No answer lines: keeps the paper short.
         story.append(Spacer(1, 5 * mm))
 
     doc.build(story)
@@ -354,8 +469,8 @@ def build_quiz_paper_docx(questions: list[dict]) -> bytes:
         f"Total marks: {sum(item['marks'] for item in questions)}"
     )
     document.add_paragraph(
-        "Instructions: Attempt all questions. Write short and long "
-        "answers in your own words."
+        "Instructions: Attempt all questions. You can also write answers "
+        "in your own words, and they must be technically correct."
     )
     document.add_paragraph("")
 
@@ -368,9 +483,7 @@ def build_quiz_paper_docx(questions: list[dict]) -> bytes:
             for letter, option in zip("ABCD", item["options"]):
                 document.add_paragraph(f"    {letter}. {option}")
         else:
-            blank_lines = 3 if item["type"] == "short" else 8
-            for _ in range(blank_lines):
-                document.add_paragraph("_" * 88)
+            pass  # No answer lines: keeps the paper short.
         document.add_paragraph("")
 
     buffer = io.BytesIO()
@@ -434,79 +547,25 @@ if st.button("Generate Quiz from PDF", type="primary"):
                     "short": int(num_short),
                     "long": int(num_long),
                 }
-                prompt = f"""
-Create questions for a student to practise, in exactly these numbers:
-- MCQ questions (type: mcq): {counts["mcq"]}
-- Short questions (type: short, 2-4 line answer): {counts["short"]}
-- Long questions (type: long, detailed paragraph answer): {counts["long"]}
-Total questions: {total_questions}. Do not create any type whose number is 0.
-Difficulty: {difficulty}
-Topic focus: {topic or "the whole document"}
-
-Use ONLY the document material below. Do not use outside knowledge.
-If the material does not support a question, do not invent it.
-
-DOCUMENT MATERIAL:
-{context}
-
-Reply with JSON only, in exactly this shape:
-{{
-  "questions": [
-    {{
-      "type": "mcq",
-      "question": "Question text?",
-      "options": ["Option A", "Option B", "Option C", "Option D"],
-      "correct_index": 0,
-      "model_answer": "",
-      "explanation": "One short line why this answer is correct.",
-      "source_page": 1
-    }},
-    {{
-      "type": "short",
-      "question": "Question text?",
-      "options": [],
-      "correct_index": -1,
-      "model_answer": "The correct answer in 2-3 short lines, from the material.",
-      "explanation": "One short line about the key point.",
-      "source_page": 1
-    }}
-  ]
-}}
-
-Rules:
-- For mcq: exactly 4 options, correct_index is 0, 1, 2 or 3, model_answer empty.
-- For short/long: options empty, correct_index -1, model_answer filled from the material, maximum 6 short lines. Keep every string short and escape quotes inside strings.
-- source_page must be the page number shown in the material.
-- Make wrong MCQ options believable but clearly wrong.
-"""
-
-                generated = []
-                last_parse_error = None
-                for attempt in range(3):
-                    attempt_prompt = prompt
-                    if attempt:
-                        attempt_prompt += (
-                            "\n\nIMPORTANT: Your previous reply was not valid "
-                            "JSON. Reply again with valid JSON only, shorter "
-                            "model answers, and escaped quotes inside strings."
-                        )
-                    try:
-                        raw = call_groq(api_key, attempt_prompt)
-                        generated = trim_to_counts(
-                            parse_questions(raw), counts
-                        )
-                        if generated:
-                            break
-                    except Exception as parse_error:
-                        last_parse_error = parse_error
-
+                generated, missing = generate_questions(
+                    api_key, counts, difficulty, topic, context
+                )
                 if not generated:
                     raise ValueError(
-                        "The AI reply could not be read after 3 tries. "
+                        "No valid questions could be generated. "
                         "Please try again with fewer questions."
-                    ) from last_parse_error
+                    )
                 st.session_state["questions"] = generated
                 st.session_state.pop("result", None)
+                if missing:
+                    missing_text = ", ".join(
+                        f"{count} {qtype}" for qtype, count in missing.items()
+                    )
+                    st.warning(
+                        "Some questions could not be generated from this "
+                        f"PDF: {missing_text} missing. The quiz below has "
+                        f"{len(generated)} questions."
+                    )
                 st.success(
                     f"Your quiz is ready! Read {len(pages)} pages and used "
                     f"{len(selected)} relevant sections."
