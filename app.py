@@ -82,29 +82,39 @@ def retrieve_chunks(chunks: list[dict], topic: str, limit: int = 8) -> list[dict
 
 def call_groq(api_key: str, prompt: str) -> str:
     last_error = ""
-    for model in MODELS:
+    # JSON mode first so the reply is valid JSON; if a model rejects
+    # JSON mode, fall back to a normal request for that model.
+    attempts = [(model, True) for model in MODELS] + [
+        (model, False) for model in MODELS
+    ]
+    for model, json_mode in attempts:
+        payload = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an expert teacher. You make quizzes only "
+                        "from the material given to you, you mark written "
+                        "answers fairly against the model answer, and you "
+                        "reply with valid JSON only. Escape any quotes "
+                        "inside strings."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.4,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
         response = requests.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
-            json={
-                "model": model,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are an expert teacher. You make quizzes only "
-                            "from the material given to you, you mark written "
-                            "answers fairly against the model answer, and you "
-                            "reply with valid JSON only."
-                        ),
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                "temperature": 0.4,
-            },
+            json=payload,
             timeout=90,
         )
         if response.ok:
@@ -123,7 +133,13 @@ def parse_json(raw: str) -> dict:
     if start == -1 or end == -1:
         raise ValueError("The AI reply was not in JSON format.")
 
-    return json.loads(cleaned[start : end + 1])
+    text = cleaned[start : end + 1]
+    try:
+        return json.loads(text, strict=False)
+    except json.JSONDecodeError:
+        # Repair the most common AI mistake: trailing commas.
+        repaired = re.sub(r",\s*([}\]])", r"\1", text)
+        return json.loads(repaired, strict=False)
 
 
 def parse_questions(raw: str) -> list[dict]:
@@ -302,7 +318,7 @@ Reply with JSON only, in exactly this shape:
       "question": "Question text?",
       "options": [],
       "correct_index": -1,
-      "model_answer": "The correct answer in 2-4 lines, from the material.",
+      "model_answer": "The correct answer in 2-3 short lines, from the material.",
       "explanation": "One short line about the key point.",
       "source_page": 1
     }}
@@ -311,15 +327,36 @@ Reply with JSON only, in exactly this shape:
 
 Rules:
 - For mcq: exactly 4 options, correct_index is 0, 1, 2 or 3, model_answer empty.
-- For short/long: options empty, correct_index -1, model_answer filled from the material.
+- For short/long: options empty, correct_index -1, model_answer filled from the material, maximum 6 short lines. Keep every string short and escape quotes inside strings.
 - source_page must be the page number shown in the material.
 - Make wrong MCQ options believable but clearly wrong.
 """
 
-                raw = call_groq(api_key, prompt)
-                generated = trim_to_counts(parse_questions(raw), counts)
+                generated = []
+                last_parse_error = None
+                for attempt in range(3):
+                    attempt_prompt = prompt
+                    if attempt:
+                        attempt_prompt += (
+                            "\n\nIMPORTANT: Your previous reply was not valid "
+                            "JSON. Reply again with valid JSON only, shorter "
+                            "model answers, and escaped quotes inside strings."
+                        )
+                    try:
+                        raw = call_groq(api_key, attempt_prompt)
+                        generated = trim_to_counts(
+                            parse_questions(raw), counts
+                        )
+                        if generated:
+                            break
+                    except Exception as parse_error:
+                        last_parse_error = parse_error
+
                 if not generated:
-                    raise ValueError("No valid questions were generated.")
+                    raise ValueError(
+                        "The AI reply could not be read after 3 tries. "
+                        "Please try again with fewer questions."
+                    ) from last_parse_error
                 st.session_state["questions"] = generated
                 st.session_state.pop("result", None)
                 st.success(
